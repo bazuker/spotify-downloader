@@ -281,6 +281,17 @@ def modernize_settings(options: DownloaderOptions):
         logger.warning(warning_msg, True, "restrict", "strict")
         options["restrict"] = "strict"
 
+    if "pesni-me" in options["audio_providers"]:
+        logger.warning("PesniMe has been removed. Using the remaining audio providers.")
+        remaining = [
+            provider
+            for provider in options["audio_providers"]
+            if provider != "pesni-me"
+        ]
+        options["audio_providers"] = (
+            remaining or DOWNLOADER_OPTIONS["audio_providers"].copy()
+        )
+
 
 class GlobalConfig:
     """
@@ -320,7 +331,7 @@ SPOTIFY_OPTIONS: SpotifyOptions = {
 }
 
 DOWNLOADER_OPTIONS: DownloaderOptions = {
-    "audio_providers": ["pesni-me", "youtube-music", "youtube"],
+    "audio_providers": ["youtube-music", "youtube"],
     "lyrics_providers": ["genius", "azlyrics", "musixmatch"],
     "genius_token": "alXXDbPZtK1m2RrZ8I4k2Hn8Ahsd0Gh_o076HYvcdlBvmc0ULL1H8Z8xRlew5qaG",
     "playlist_numbering": False,
