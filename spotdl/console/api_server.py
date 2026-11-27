@@ -1033,6 +1033,27 @@ def api_server(
     uvicorn.run(app, host=host, port=port)
 
 
+def _track_downloads(downloader: Downloader, job: Job) -> None:
+    """Track the per-song coroutine used by the batch downloader."""
+    download = downloader.async_search_and_download
+
+    async def tracked_download(song: Song) -> Tuple[Song, Optional[Path]]:
+        with job.lock:
+            if job.cancelled:
+                raise JobCancelled()
+
+        result = await download(song)
+        with job.lock:
+            if result[1] is None:
+                job.errored += 1
+                job.errored_tracks.append(result[0].display_name)
+            else:
+                job.downloaded += 1
+        return result
+
+    downloader.async_search_and_download = tracked_download
+
+
 def _run_job(job: Job, base_settings: DownloaderOptions) -> None:
     """Worker thread body for a single download job."""
 
@@ -1077,27 +1098,7 @@ def _run_job(job: Job, base_settings: DownloaderOptions) -> None:
             job.total = max(0, len(songs) - archive_skipped)
             job.state = STATE_DOWNLOADING
 
-        # `search_and_download` is the per-song synchronous worker called
-        # from each pool_download coroutine. Wrapping it gives us per-track
-        # progress without reimplementing spotdl's orchestrator. We also
-        # check job.cancelled here — raising JobCancelled out of the wrapper
-        # propagates through download_multiple_songs and is caught below.
-        original_search_and_download = downloader.search_and_download
-
-        def tracked_search_and_download(song):
-            with job.lock:
-                if job.cancelled:
-                    raise JobCancelled()
-            result = original_search_and_download(song)
-            with job.lock:
-                if result[1] is not None:
-                    job.downloaded += 1
-                else:
-                    job.errored += 1
-                    job.errored_tracks.append(song.display_name)
-            return result
-
-        downloader.search_and_download = tracked_search_and_download  # type: ignore[assignment]
+        _track_downloads(downloader, job)
 
         results = downloader.download_multiple_songs(songs)
 
@@ -1254,22 +1255,7 @@ def _run_sync_job(
                 job.state = STATE_DONE
             return
 
-        original_search_and_download = downloader.search_and_download
-
-        def tracked_search_and_download(song):
-            with job.lock:
-                if job.cancelled:
-                    raise JobCancelled()
-            result = original_search_and_download(song)
-            with job.lock:
-                if result[1] is not None:
-                    job.downloaded += 1
-                else:
-                    job.errored += 1
-                    job.errored_tracks.append(song.display_name)
-            return result
-
-        downloader.search_and_download = tracked_search_and_download  # type: ignore[assignment]
+        _track_downloads(downloader, job)
 
         results = downloader.download_multiple_songs(songs)
 

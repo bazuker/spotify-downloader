@@ -1,10 +1,41 @@
-from unittest.mock import Mock
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from spotdl.console.api_server import _resolve_delete_scope, api_server
+from spotdl.console.api_server import (
+    Job,
+    JobCancelled,
+    _resolve_delete_scope,
+    _track_downloads,
+    api_server,
+)
+from spotdl.download.downloader import Downloader
 from spotdl.utils.config import DOWNLOADER_OPTIONS, WEB_OPTIONS
 from spotdl.utils.spotify import SpotifyClient
+
+
+@pytest.mark.asyncio
+async def test_job_tracks_results_from_actual_download_pool():
+    downloader = Downloader.__new__(Downloader)
+    downloader.semaphore = asyncio.Semaphore(1)
+    good, bad = Mock(), Mock(display_name="Unavailable track")
+    output = Path("downloaded.mp3")
+    worker = AsyncMock(side_effect=[(good, output), (bad, None)])
+    downloader.async_search_and_download = worker
+    job = Job(id="test", url="playlist", skipped=13)
+    _track_downloads(downloader, job)
+
+    assert await downloader.pool_download(good) == (good, output)
+    assert await downloader.pool_download(bad) == (bad, None)
+    assert (job.downloaded, job.errored, job.skipped) == (1, 1, 13)
+    assert job.errored_tracks == ["Unavailable track"]
+
+    job.cancelled = True
+    with pytest.raises(JobCancelled):
+        await downloader.pool_download(Mock())
+    assert worker.await_count == 2
 
 
 @pytest.mark.parametrize("track_key", ["track", "item"])
