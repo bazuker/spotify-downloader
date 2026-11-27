@@ -1929,7 +1929,11 @@ def _resolve_delete_scope(url: str, kind: str) -> List[str]:
         page = client.playlist_items(url, additional_types=("track",))
         while page:
             for item in page.get("items") or []:
-                track = item.get("track") if isinstance(item, dict) else None
+                track = (
+                    item.get("track") or item.get("item")
+                    if isinstance(item, dict)
+                    else None
+                )
                 if track and track.get("external_urls", {}).get("spotify"):
                     urls.append(track["external_urls"]["spotify"])
             page = client.next(page) if page.get("next") else None

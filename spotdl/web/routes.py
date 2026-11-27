@@ -4,14 +4,14 @@ Module which contains the web client routes and functions.
 
 import asyncio
 import uuid
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional, cast
 
 # from datastar_py.sse import DatastarEvent
 from datastar_py.fastapi import ReadSignals
 from datastar_py.fastapi import (
     ServerSentEventGenerator as SSE,  # DatastarResponse,; read_signals,
 )
-from datastar_py.fastapi import datastar_response
 from fastapi import APIRouter, Request
 from fastapi.templating import Jinja2Templates
 
@@ -22,13 +22,13 @@ from spotdl.utils.config import get_spotdl_path
 from spotdl.utils.ffmpeg import FFMPEG_FORMATS
 from spotdl.utils.search import get_search_results
 from spotdl.utils.web import Client, app_state, validate_search_term
-from spotdl.web.utils import Signals, handle_signals
+from spotdl.web.utils import Signals, datastar_response, handle_signals
 
 __all__ = ["router"]
 
 router = APIRouter()
 
-templates = Jinja2Templates(directory="spotdl/web/components")
+templates = Jinja2Templates(directory=Path(__file__).parent / "components")
 
 
 # PATHS
@@ -40,8 +40,9 @@ async def home(request: Request):
     Handle the home page request.
     """
     return templates.TemplateResponse(
+        request=request,
         name="home.html.j2",
-        context={"request": request, "__version__": __version__},
+        context={"__version__": __version__},
     )
 
 
@@ -51,8 +52,9 @@ async def search(q: Optional[str], request: Request):
     Handle the search input.
     """
     return templates.TemplateResponse(
+        request=request,
         name="search.html.j2",
-        context={"request": request, "__version__": __version__, "search_term": q},
+        context={"__version__": __version__, "search_term": q},
     )
 
 
@@ -62,9 +64,9 @@ async def downloads(request: Request):
     Handle the downloads page request.
     """
     return templates.TemplateResponse(
+        request=request,
         name="downloads.html.j2",
         context={
-            "request": request,
             "__version__": __version__,
         },
     )
@@ -109,11 +111,9 @@ async def handle_get_client_load(datastar_signals: ReadSignals):
     )
     try:
         while True:
-            yield SSE.patch_elements(
-                f"""<div id="overall-completed-tasks">
+            yield SSE.patch_elements(f"""<div id="overall-completed-tasks">
                 {len(client.downloader.progress_handler.progress_tracker.songs)}
-                </div>"""
-            )
+                </div>""")
             await asyncio.sleep(1)
     finally:
         app_state.logger.info(f"[{signals.client_id}] Unloading client...")
@@ -198,7 +198,7 @@ async def handle_get_client_settings(datastar_signals: ReadSignals):
     app_state.logger.info(f"[{signals.client_id}] Sending client settings...")
     yield SSE.patch_signals(
         {
-            "downloader_settings": client.downloader_settings,
+            "downloader_settings": cast(Any, client.downloader_settings),
         }
     )
 
@@ -211,12 +211,19 @@ async def handle_post_client_settings(datastar_signals: ReadSignals):
     """
     signals = handle_signals(datastar_signals)
     client = Client.get_instance(signals.client_id)
-    if client is not None:
+    error = None
+    if client is not None and signals.downloader_settings is not None:
         app_state.logger.info(f"[{signals.client_id}] Updating settings...")
-        if signals.downloader_settings is not None:
-            client.downloader_settings = signals.downloader_settings
-        yield SSE.patch_elements(
-            """
+        try:
+            client.update_settings(signals.downloader_settings)
+        except ValueError as exception:
+            error = str(exception)
+            app_state.logger.warning(
+                f"[{signals.client_id}] Invalid settings, not saved: {error}"
+            )
+
+    if client is not None and error is None:
+        yield SSE.patch_elements("""
                 <div id="settings-status">
                     <div id="settings-is-saved" class="alert alert-success shadow-lg">
                         <div>
@@ -235,22 +242,28 @@ async def handle_post_client_settings(datastar_signals: ReadSignals):
                         </div>
                     </div>
                 </div>
-            """
-        )
+            """)
         yield SSE.patch_signals(
             {
-                "downloader_settings": client.downloader_settings,
+                "downloader_settings": cast(Any, client.downloader_settings),
             }
         )
     else:
-        app_state.logger.warning(
-            f"[{signals.client_id}] Client not found, cannot update settings."
-        )
-        yield SSE.patch_elements(
-            templates.get_template("status-disconnected.html.j2").render()
-        )
-        yield SSE.patch_elements(
-            """
+        if client is None:
+            app_state.logger.warning(
+                f"[{signals.client_id}] Client not found, cannot update settings."
+            )
+            yield SSE.patch_elements(
+                templates.get_template("status-disconnected.html.j2").render()
+            )
+        else:
+            # Put the settings shown in the UI back to the saved ones
+            yield SSE.patch_signals(
+                {
+                    "downloader_settings": cast(Any, client.downloader_settings),
+                }
+            )
+        yield SSE.patch_elements("""
                 <div id="settings-status">
                     <div id="settings-is-not-saved" class="alert alert-error shadow-lg">
                         <div>
@@ -271,16 +284,13 @@ async def handle_post_client_settings(datastar_signals: ReadSignals):
                         </div>
                     </div>
                 </div>
-            """
-        )
+            """)
     #  sleep for 3 seconds then clear the status message
     await asyncio.sleep(3)
-    yield SSE.patch_elements(
-        """
+    yield SSE.patch_elements("""
             <div id="settings-status">
             </div>
-        """
-    )
+        """)
 
 
 @router.post("/client/download/")
@@ -313,15 +323,14 @@ async def gen_download(signals: Signals):
     app_state.logger.info(
         f"[{signals.client_id}] Download requested: {signals.song_url}"
     )
-    yield SSE.patch_elements(
-        f"""
+    yield SSE.patch_elements(f"""
             <button id="download-{signals.song_url}" class="btn btn-primary btn-square loading">
                 </button>
-        """
-    )
+        """)
 
+    # Use the server's output setting, clients can't choose where files go
     if app_state.web_settings.get("web_use_output_dir", False):
-        client.downloader.settings["output"] = client.downloader_settings["output"]
+        client.downloader.settings["output"] = app_state.downloader_settings["output"]
     else:
         client.downloader.settings["output"] = str(
             (get_spotdl_path() / f"web/sessions/{client.client_id}").absolute()
@@ -334,13 +343,11 @@ async def gen_download(signals: Signals):
 
         # Download Song
         _, path = await client.downloader.pool_download(song)
-        yield SSE.patch_elements(
-            f"""
+        yield SSE.patch_elements(f"""
             <button id="download-{signals.song_url}" class="btn btn-primary btn-square">
                     <iconify-icon icon="clarity:check-line" style="font-size: 24px"></iconify-icon>
                 </button>
-        """
-        )
+        """)
 
         if path is None:
             app_state.logger.error(f"Failure downloading {song.name}")
@@ -386,7 +393,7 @@ async def handle_get_client_component_settings(datastar_signals: ReadSignals):
     # print(f"{spotify_client = }")
     yield SSE.patch_signals(
         {
-            "downloader_settings": client.downloader_settings,
+            "downloader_settings": cast(Any, client.downloader_settings),
             # "spotify_settings": {
             #     "client_id": spotify_client.credential_manager.client_id
             # },
